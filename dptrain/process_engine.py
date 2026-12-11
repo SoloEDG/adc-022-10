@@ -17,9 +17,10 @@ import numpy as np
 
 from . import clip as clip_mod
 from . import grads as grads_mod
+from . import groups as groups_mod
 from . import norms as norms_mod
 from . import noise as noise_mod
-from .account import Accountant
+from .account import Accountant, GroupAccountant, RELEASE_RDP
 from .data import Dataset
 from .plan import FixedBatchSampler
 from .state import FORMAT_VERSION, load as load_v1, save as save_v1
@@ -42,6 +43,11 @@ class ProcConfig:
     delta: float = 1e-5
     seed: int = 7
     timeout: float = 5.0
+    clip_w: Optional[float] = None
+    clip_b: Optional[float] = None
+    sigma_w: Optional[float] = None
+    sigma_b: Optional[float] = None
+    release_convention: str = RELEASE_RDP
 
 
 @dataclass
@@ -105,6 +111,16 @@ class WorkerClient:
         self.alive = False
 
 
+def _parse_groups(spec):
+    if spec is None:
+        return None
+    return tuple(
+        groups_mod.ParamGroup(g["name"], int(g["start"]), int(g["stop"]),
+                              float(g["clip"]), float(g.get("sigma", 0.0)))
+        for g in spec
+    )
+
+
 def _worker_loop(conn, x, y, classes, dim, start, stop, seed):
     params = None
     momentum = np.zeros(max(0, stop - start), dtype=np.float64)
@@ -128,23 +144,41 @@ def _worker_loop(conn, x, y, classes, dim, start, stop, seed):
         elif cmd == "norm":
             full = np.asarray(msg["params"], dtype=np.float64)
             records = np.asarray(msg["records"], dtype=np.int64)
+            groups = _parse_groups(msg.get("groups"))
             version = int(msg["version"])
             if records.size == 0:
-                conn.send({"kind": "norm", "version": version, "worker": msg["worker"],
-                           "norm_sq": np.zeros(0), "loss_sum": 0.0, "count": 0})
+                out = {"kind": "norm", "version": version, "worker": msg["worker"],
+                       "norm_sq": np.zeros(0), "loss_sum": 0.0, "count": 0}
+                if groups is not None:
+                    out["group_norm_sq"] = {
+                        j: np.zeros(0, dtype=np.float64)
+                        for j, _g, _lo, _hi in groups_mod.overlaps(groups, start, stop)
+                    }
+                conn.send(out)
                 continue
             p = grads_mod.unflatten(full, classes, dim)
             g, losses = grads_mod.per_sample_grads(p, x[records], y[records])
             local = g[:, start:stop]
-            conn.send({
+            out = {
                 "kind": "norm", "version": version, "worker": msg["worker"],
                 "norm_sq": norms_mod.shard_norm_sq_partials(local),
                 "loss_sum": float(np.sum(losses)), "count": int(records.size),
-            })
+            }
+            if groups is not None:
+                # Local partial squared norm of every group overlapping this
+                # shard; the coordinator reduces them into one factor per
+                # (sample, group).
+                out["group_norm_sq"] = {
+                    j: np.einsum("ij,ij->i", g[:, start + lo:start + hi],
+                                 g[:, start + lo:start + hi])
+                    for j, _g, lo, hi in groups_mod.overlaps(groups, start, stop)
+                }
+            conn.send(out)
         elif cmd == "prepare":
             full = np.asarray(msg["params"], dtype=np.float64)
             records = np.asarray(msg["records"], dtype=np.int64)
             factors = np.asarray(msg["factors"], dtype=np.float64)
+            groups = _parse_groups(msg.get("groups"))
             version = int(msg["version"])
             n = max(1, int(records.size))
             if records.size == 0:
@@ -152,7 +186,15 @@ def _worker_loop(conn, x, y, classes, dim, start, stop, seed):
             else:
                 p = grads_mod.unflatten(full, classes, dim)
                 g, _ = grads_mod.per_sample_grads(p, x[records], y[records])
-                local_sum = clip_mod.clipped_sum(g[:, start:stop], factors)
+                if groups is None:
+                    local_sum = clip_mod.clipped_sum(g[:, start:stop], factors)
+                else:
+                    # factors is (samples, groups); each group's slice is
+                    # clipped with its own factor.  The coordinator generated
+                    # exactly one noise vector per group for this step and
+                    # sliced it for this shard, so no independent noise is
+                    # drawn here.
+                    local_sum = groups_mod.clipped_sum_local(g, factors, groups, start, stop)
             noise = np.asarray(msg["noise"], dtype=np.float64)
             u = local_sum / float(n) + noise
             m = (msg["beta"] * momentum + u) if msg["beta"] else u.copy()
@@ -198,7 +240,7 @@ def _worker_loop(conn, x, y, classes, dim, start, stop, seed):
 
 class ProcessEngine:
     def __init__(self, dataset: Dataset, params: np.ndarray, config: ProcConfig,
-                 accountant: Optional[Accountant] = None):
+                 accountant=None):
         self.dataset = dataset
         self.config = config
         self.params = np.asarray(params, dtype=np.float64).copy()
@@ -206,14 +248,37 @@ class ProcessEngine:
         self.step = 0
         self.version = 0
         self.sampler = FixedBatchSampler(len(dataset), config.batch, config.seed)
-        self.accountant = accountant or Accountant(
-            delta=config.delta, sigma=config.sigma, q_default=float(config.batch) / len(dataset)
+        self.groups = groups_mod.from_config(
+            self.params.size, dataset.classes, dataset.dim,
+            config.clip, config.clip_w, config.clip_b,
+            config.sigma, config.sigma_w, config.sigma_b,
         )
+        if accountant is None:
+            if self.groups is None:
+                accountant = Accountant(
+                    delta=config.delta, sigma=config.sigma,
+                    q_default=float(config.batch) / len(dataset),
+                )
+            else:
+                accountant = GroupAccountant(
+                    delta=config.delta, q_default=float(config.batch) / len(dataset),
+                    convention=getattr(config, "release_convention", RELEASE_RDP),
+                )
+        self.accountant = accountant
         self.workers: List[WorkerClient] = []
         self.ctx = multiprocessing.get_context("spawn")
         self.restarts = 0
         self.duplicates = 0
         self._start_workers(config.workers)
+
+    def _group_spec(self):
+        if self.groups is None:
+            return None
+        return [
+            {"name": g.name, "start": g.start, "stop": g.stop,
+             "clip": g.clip, "sigma": g.sigma}
+            for g in self.groups
+        ]
 
     # ------------------------------------------------------------------
     def _bounds(self, workers):
@@ -285,11 +350,13 @@ class ProcessEngine:
 
     def _attempt(self, plan, version, attempts):
         records = [s.record for s in plan.samples]
+        group_spec = self._group_spec()
         # phase 1: local squared norms
         for i, w in enumerate(self.workers):
             w.send({"cmd": "norm", "version": version, "worker": i,
-                    "params": self.params, "records": records})
+                    "params": self.params, "records": records, "groups": group_spec})
         parts = {}
+        group_parts = {}
         losses = 0.0
         count = 0
         for w in self.workers:
@@ -298,21 +365,47 @@ class ProcessEngine:
                 self.duplicates += 1
                 continue
             parts[msg["worker"]] = np.asarray(msg["norm_sq"], dtype=np.float64)
+            if self.groups is not None:
+                for j, part in msg["group_norm_sq"].items():
+                    arr = np.asarray(part, dtype=np.float64)
+                    group_parts[j] = arr if j not in group_parts else group_parts[j] + arr
             losses += float(msg["loss_sum"])
             count = int(msg["count"])
         if len(parts) != len(self.workers):
             raise ProcessError("incomplete norm phase")
-        total_sq = np.sum([parts[i] for i in range(len(self.workers))], axis=0)
-        norms = np.sqrt(np.maximum(total_sq, 0.0))
-        factors = np.where(norms <= self.config.clip, 1.0,
-                           self.config.clip / np.maximum(norms, 1e-300))
-        noise = noise_mod.noise_vector(self.config.seed, plan.step, self.params.size)
+        if self.groups is not None:
+            # Sum the per-shard partial squared norms of each group *before*
+            # taking the root: one factor per (sample, group) for the step.
+            totals = [group_parts.get(j) for j in range(len(self.groups))]
+            for j, total in enumerate(totals):
+                if total is None:
+                    raise ProcessError(
+                        "group %r missing from norm phase" % (self.groups[j].name,)
+                    )
+            norms = np.stack([np.sqrt(np.maximum(t, 0.0)) for t in totals], axis=1)
+            factors = groups_mod.factors_from_norms(norms, self.groups)
+            # Exactly one noise vector per group for the whole step; each worker
+            # receives the slice for its shard, so a group split over several
+            # workers is still noised once.
+            raw, scaled = groups_mod.scaled_group_noise(
+                self.config.seed, plan.step, self.groups, max(1, count)
+            )
+            noise = scaled
+            charge_groups = True
+        else:
+            total_sq = np.sum([parts[i] for i in range(len(self.workers))], axis=0)
+            norms = np.sqrt(np.maximum(total_sq, 0.0))
+            factors = np.where(norms <= self.config.clip, 1.0,
+                               self.config.clip / np.maximum(norms, 1e-300))
+            noise = noise_mod.noise_vector(self.config.seed, plan.step, self.params.size)
+            noise = noise * (self.config.sigma * self.config.clip)
+            charge_groups = False
         # phase 2: prepare
         for i, w in enumerate(self.workers):
             w.send({"cmd": "prepare", "version": version, "worker": i,
                     "params": self.params, "records": records, "factors": factors,
-                    "noise": noise[w.start:w.stop], "lr": self.config.lr,
-                    "beta": self.config.beta})
+                    "groups": group_spec, "noise": noise[w.start:w.stop],
+                    "lr": self.config.lr, "beta": self.config.beta})
         prepared = set()
         for w in self.workers:
             msg = w.recv(self.config.timeout)
@@ -346,8 +439,11 @@ class ProcessEngine:
         self.momentum = new_momentum
         self.step += 1
         self.version = version
-        self.accountant.charge(plan.q)
-        update = noise * (self.config.sigma * self.config.clip)
+        if charge_groups:
+            self.accountant.charge_step(self.groups, plan.q)
+        else:
+            self.accountant.charge(plan.q)
+        update = noise
         return StepOutcome(
             step=self.step - 1, version=version, batch=count, loss=losses / max(1, count),
             grad=np.zeros_like(self.params), update=update, noise=noise,
@@ -381,6 +477,7 @@ class ProcessEngine:
             "bounds": [[w.start, w.stop] for w in self.workers],
             "spent_epsilon": self.accountant.epsilon(),
             "attempted": self.accountant.attempted,
+            "accountant": self.accountant.snapshot(),
             "config": self.config.__dict__,
             "sampler": self.sampler.state(),
             "shards": [{"start": s["start"], "stop": s["stop"],
@@ -400,9 +497,13 @@ class ProcessEngine:
         self.params = np.asarray(meta["params"], dtype=np.float64).copy()
         self.step = int(meta["step"])
         self.version = int(meta.get("engineVersion", self.step))
-        self.accountant.restore({"attempted": int(meta.get("attempted", 0)),
-                                 "sigma": meta["config"]["sigma"],
-                                 "q_default": float(meta["config"]["batch"]) / len(self.dataset)})
+        saved = meta.get("accountant")
+        if saved:
+            self.accountant.restore(saved)
+        else:
+            self.accountant.restore({"attempted": int(meta.get("attempted", 0)),
+                                     "sigma": meta["config"]["sigma"],
+                                     "q_default": float(meta["config"]["batch"]) / len(self.dataset)})
         self.sampler.load_state(meta["sampler"])
         if workers is not None and workers != len(self.workers):
             self._start_workers(int(workers))

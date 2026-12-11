@@ -35,6 +35,11 @@ def _engine(args):
         beta=args.beta,
         delta=args.delta,
         seed=args.seed,
+        clip_w=args.clip_w,
+        clip_b=args.clip_b,
+        sigma_w=args.sigma_w,
+        sigma_b=args.sigma_b,
+        release_convention=args.release_convention,
     )
     engine = Engine(data, params.flat(), cfg)
     if args.load:
@@ -49,7 +54,10 @@ def cmd_train_ipc(args):
     params = grads_mod.init_params(data.classes, data.dim, seed=args.seed).flat()
     cfg = ProcConfig(batch=args.batch, workers=args.workers, sigma=args.sigma,
                      clip=args.clip, lr=args.lr, beta=args.beta, delta=args.delta,
-                     seed=args.seed, timeout=args.timeout)
+                     seed=args.seed, timeout=args.timeout,
+                     clip_w=args.clip_w, clip_b=args.clip_b,
+                     sigma_w=args.sigma_w, sigma_b=args.sigma_b,
+                     release_convention=args.release_convention)
     eng = ProcessEngine(data, params, cfg)
     try:
         if args.load:
@@ -170,6 +178,16 @@ def build_parser():
     common.add_argument("--save", default="")
     common.add_argument("--load", default="")
     common.add_argument("--json", action="store_true")
+    common.add_argument("--clip-w", type=float, default=None,
+                        help="per-group clip bound for the weight matrix; enables per-group mode")
+    common.add_argument("--clip-b", type=float, default=None,
+                        help="per-group clip bound for the bias column")
+    common.add_argument("--sigma-w", type=float, default=None,
+                        help="noise multiplier for the weight group (defaults to --sigma)")
+    common.add_argument("--sigma-b", type=float, default=None,
+                        help="noise multiplier for the bias group (defaults to --sigma)")
+    common.add_argument("--release-convention", choices=["rdp", "epsilon_sum"],
+                        default="rdp", help="how per-group releases compose into total epsilon")
 
     t = sub.add_parser("train", parents=[common])
     t.set_defaults(func=cmd_train)

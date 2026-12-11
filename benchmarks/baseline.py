@@ -80,6 +80,25 @@ def main():
     out["step3_ms"] = 1000.0 * timed(three_steps, args.repeat)
     out["step_peak_mb"] = step_peak / 1e6
 
+    # Per-group (weights/bias) path: same load, separate bounds and budgets.
+    def three_grouped_steps():
+        e = Engine(data, params.flat(), EngineConfig(
+            batch=args.batch, sigma=0.1, clip=1.0, clip_w=1.0, clip_b=0.1,
+            lr=0.5, seed=7, steps=3,
+        ))
+        for p in plans:
+            e.run_step(p)
+
+    tracemalloc.start()
+    three_grouped_steps()
+    _, group_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    grouped_ms = 1000.0 * timed(three_grouped_steps, args.repeat)
+    out["group_step3_ms"] = grouped_ms
+    out["group_step_peak_mb"] = group_peak / 1e6
+    out["group_step3_ratio"] = grouped_ms / out["step3_ms"]
+    out["group_step_peak_ratio"] = group_peak / step_peak
+
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "ckpt.npz")
         out["ckpt_save_ms"] = 1000.0 * timed(

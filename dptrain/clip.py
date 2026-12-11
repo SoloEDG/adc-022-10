@@ -3,11 +3,17 @@
 The logical step is the privacy unit.  A physical micro-batch is only an
 execution detail: splitting a step must not change how much each sample
 contributes.
+
+Clipping is per *parameter group* (see :mod:`dptrain.groups`): each sample's
+weight-matrix block and bias block are clipped against their own bounds.  A
+group that is spread over several parameter shards is still clipped exactly
+once, using the norm reduced across all shards that own part of it.
 """
 from typing import List, Sequence, Tuple
 
 import numpy as np
 
+from . import groups as groups_mod
 from .norms import clip_factors, norm_sq
 
 
@@ -63,3 +69,40 @@ def sample_weight(count: int, total: int) -> float:
 def contribution_norm_sq(grads: np.ndarray) -> np.ndarray:
     g = np.asarray(grads, dtype=np.float64)
     return np.einsum("ij,ij->i", g, g)
+
+
+# ----------------------------------------------------------------------
+# per-group clipping (group-level, shard-agnostic)
+# ----------------------------------------------------------------------
+def group_norms_sq(grads: np.ndarray, groups: Sequence) -> np.ndarray:
+    """Squared per-sample norm for every group, shape ``(batch, groups)``."""
+    return groups_mod.sample_norms_sq(grads, groups)
+
+
+def group_clip_factors(grads: np.ndarray, groups: Sequence) -> np.ndarray:
+    """Per-sample factors ``(batch, groups)`` using each group's own bound."""
+    return groups_mod.group_factors(grads, groups)
+
+
+def clipped_group_sum(grads: np.ndarray, factors: np.ndarray,
+                      groups: Sequence) -> np.ndarray:
+    """Sum of group-clipped samples over the full flat vector."""
+    return groups_mod.clipped_sum(grads, factors, groups)
+
+
+def clipped_group_mean(grads: np.ndarray, groups: Sequence,
+                       count: int = None) -> Tuple[np.ndarray, np.ndarray]:
+    """Clip a micro-batch per group and return ``(mean, factors)``.
+
+    ``mean`` is over all samples in the micro-batch (``count`` defaults to the
+    batch size).  This is the single clipping site: callers must pass every
+    column of a group here together, never one shard at a time.
+    """
+    g = np.asarray(grads, dtype=np.float64)
+    if g.ndim != 2:
+        raise ValueError("grads must be a (batch, params) matrix")
+    factors = group_clip_factors(g, groups)
+    n = int(g.shape[0] if count is None else count)
+    if n <= 0:
+        return np.zeros(g.shape[1], dtype=np.float64), factors
+    return groups_mod.clipped_sum(g, factors, groups) / float(n), factors
