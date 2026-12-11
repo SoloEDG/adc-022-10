@@ -1,0 +1,10 @@
+{
+  "batch": 64,
+  "checkpoint": "legacy/run-a-v1.npz",
+  "delta": 1e-05,
+  "note": "frozen legacy run from an older engine version",
+  "q": 0.125,
+  "seed": 7,
+  "sigma": 0.1,
+  "steps": 12
+}

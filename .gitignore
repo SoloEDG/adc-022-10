@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.npz
+.pytest_cache/
+
+# PINRU annotation baseline
+node_modules/
+.DS_Store
+.env
+.env.*
+!.env.example
+!.env.sample
